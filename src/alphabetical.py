@@ -1,4 +1,5 @@
 import re
+import json
 from collections import defaultdict
 from urllib.parse import urlparse, urlunparse
 
@@ -30,7 +31,19 @@ def convert_to_title_case(readme_text):
             # fall back to the original behavior (title-case the original text)
             return f"[{inner.title()}]"
         processed = " ".join(cleaned_tokens).strip()
-        return f"[{processed.title()}]"
+
+        # Preserve words with internal capitals (like DevOps, GitHub, PostgreSQL, GenAI, etc.)
+        # and fully uppercase words (like PERN, API, SQL, etc.)
+        result_tokens = []
+        for token in processed.split():
+            # Check if the word has uppercase letters after the first character (e.g. DevOps, GenAI)
+            # OR if the entire word is uppercase (e.g. PERN, API, SQL)
+            if len(token) > 1 and (any(c.isupper() for c in token[1:]) or token.isupper()):
+                result_tokens.append(token)  # keep as-is
+            else:
+                result_tokens.append(token.title())  # apply title case
+
+        return f"[{' '.join(result_tokens)}]"
 
     # Use a lookahead to ensure we only match bracket text that precedes a (
     return re.sub(r"\[([^]]+)](?=\()", _tc_match, readme_text)
@@ -69,6 +82,141 @@ def find_duplicate_lines(lines, ignore_case=False, ignore_trailing_whitespace=Tr
     # Build duplicates keyed by representative original line text
     duplicates = {representative[k]: v for k, v in positions.items() if len(v) > 1}
     return duplicates
+
+
+def validate_section_placement(lines):
+    """
+    Validate that all entries are in the correct alphabetical section.
+    Move any misplaced entries to their correct sections.
+    Returns (corrected_lines, moved_count).
+    """
+    import unicodedata
+
+    header_pattern = re.compile(r"^##\s+([A-Z])$")
+    link_pattern = re.compile(r"^-\s+\[([^]]+)\]")
+
+    # Build a structure: {section_letter: {'lines': [], 'entries': []}}
+    sections_order = []
+    sections = {}
+    current_section = None
+    preamble = []
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        header_match = header_pattern.match(line.rstrip())
+
+        if header_match:
+            section_letter = header_match.group(1)
+            current_section = section_letter
+            if section_letter not in sections:
+                sections[section_letter] = {'header': line, 'before': [], 'entries': [], 'after': []}
+                sections_order.append(section_letter)
+            i += 1
+        elif current_section is None:
+            # Before any section headers
+            preamble.append(line)
+            i += 1
+        elif current_section and line.startswith("- "):
+            # This is an entry
+            sections[current_section]['entries'].append(line)
+            i += 1
+        else:
+            # Other lines (empty lines, etc.) - track whether before or after entries
+            if current_section:
+                if not sections[current_section]['entries']:
+                    sections[current_section]['before'].append(line)
+                else:
+                    sections[current_section]['after'].append(line)
+            i += 1
+
+    # Now validate and move entries
+    moved_count = 0
+    for section_letter in list(sections_order):  # Use list() to avoid modification during iteration
+        section = sections[section_letter]
+        correct_entries = []
+
+        for entry in section['entries']:
+            link_match = link_pattern.match(entry)
+            if link_match:
+                name = link_match.group(1).strip()
+                if not name:
+                    correct_entries.append(entry)
+                    continue
+
+                # Get the first character
+                first_char = name[0].upper()
+
+                # Normalize accented characters (e.g., 'É' -> 'E', 'Ö' -> 'O')
+                try:
+                    normalized = unicodedata.normalize('NFD', first_char)
+                    base_char = normalized[0] if normalized else first_char
+                except Exception:
+                    base_char = first_char
+
+                # If not a letter A-Z, keep in current section
+                if not base_char.isalpha() or not base_char.isupper():
+                    correct_entries.append(entry)
+                    continue
+
+                # Check if in correct section
+                if base_char == section_letter:
+                    correct_entries.append(entry)
+                else:
+                    # Need to move this entry
+                    moved_count += 1
+
+                    # Add to correct section
+                    if base_char in sections:
+                        sections[base_char]['entries'].append(entry)
+                    else:
+                        # Create new section
+                        sections[base_char] = {
+                            'header': f"## {base_char}\n",
+                            'before': ['\n'],
+                            'entries': [entry],
+                            'after': []
+                        }
+                        # Insert in alphabetical order
+                        insert_idx = 0
+                        for idx, letter in enumerate(sections_order):
+                            if letter < base_char:
+                                insert_idx = idx + 1
+                        sections_order.insert(insert_idx, base_char)
+            else:
+                # Keep entries that don't match pattern
+                correct_entries.append(entry)
+
+        # Update section with corrected entries
+        section['entries'] = correct_entries
+
+    # Rebuild the file
+    result = []
+    result.extend(preamble)
+
+    for idx, section_letter in enumerate(sections_order):
+        section = sections[section_letter]
+        
+        # Add section header
+        result.append(section['header'])
+        
+        # Add lines before entries (typically one blank line)
+        result.extend(section['before'])
+        
+        # Add entries
+        result.extend(section['entries'])
+        
+        # Add lines after entries
+        # If there are 'after' lines, use them
+        if section['after']:
+            result.extend(section['after'])
+        else:
+            # Ensure there's a blank line after the last entry if not the last section
+            # and if entries exist in this section
+            if section['entries'] and idx < len(sections_order) - 1:
+                result.append('\n')
+
+    return result, moved_count
 
 
 def sort_lists_alphabetically(lines):
@@ -407,6 +555,60 @@ def remove_exact_duplicate_links(lines):
     return result, removed
 
 
+def extract_portfolio_data(lines):
+    """
+    Extract portfolio data from README lines.
+    Returns a list of dictionaries with name, url, and optional tagline.
+
+    Format expected:
+    - [Name](url)
+    - [Name](url) [tagline]
+    """
+    portfolios = []
+    # Regex to match markdown links with optional tagline
+    # Pattern: - [name](url) optional[tagline]
+    pattern = re.compile(r'^-\s+\[([^\]]+)\]\(([^)]+)\)(?:\s+\[([^\]]*)\])?')
+
+    for line in lines:
+        match = pattern.match(line.strip())
+        if match:
+            name = match.group(1).strip()
+            url = match.group(2).strip()
+            tagline = match.group(3).strip() if match.group(3) else None
+
+            portfolio_entry = {
+                "name": name,
+                "url": url
+            }
+
+            if tagline:
+                portfolio_entry["tagline"] = tagline
+
+            portfolios.append(portfolio_entry)
+
+    return portfolios
+
+
+def create_feed_json(readme_path="README.md", output_path="feed.json"):
+    """
+    Read README.md and create/update feed.json with portfolio data.
+    Returns the number of portfolios extracted.
+    """
+    try:
+        with open(readme_path, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+
+        portfolios = extract_portfolio_data(lines)
+
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(portfolios, f, indent=2, ensure_ascii=False)
+
+        return len(portfolios)
+    except Exception as e:
+        print(f"Error creating feed.json: {e}")
+        return 0
+
+
 def main():
     # Open with explicit utf-8
     with open("README.md", "r", encoding="utf-8") as file:
@@ -445,8 +647,13 @@ def main():
     normalized_lines = [desc_bracket_re.sub(_norm_desc, line) for line in trimmed_lines]
     normalized_lines = [desc_paren_re.sub(_norm_desc, line) for line in normalized_lines]
 
+    # Remove extra spaces at the start/end inside bracketed descriptions
+    # Matches [ spaces content spaces ] and removes the extra spaces
+    bracket_padding_re = re.compile(r"\[\s+([^]]*?)\s+\]")
+    cleaned_bracket_lines = [bracket_padding_re.sub(r"[\1]", line) for line in normalized_lines]
+
     # New: remove duplicate URLs across the document (keep first occurrence)
-    url_deduped_lines, url_removed = remove_duplicate_urls(normalized_lines)
+    url_deduped_lines, url_removed = remove_duplicate_urls(cleaned_bracket_lines)
     if url_removed:
         print(f"Removed {url_removed} duplicate URL line(s) from README.md (kept first occurrences).")
 
@@ -476,8 +683,13 @@ def main():
     if duplicates_removed:
         print(f"Removed {duplicates_removed} duplicate line(s) from README.md (kept first occurrences).")
 
-    # Sort and write back (using the deduplicated list)
-    sorted_lines, header_indices = sort_lists_alphabetically(deduped_lines)
+    # NEW: Validate and reorganize sections - move misplaced entries to correct sections
+    reorganized_lines, moved_count = validate_section_placement(deduped_lines)
+    if moved_count:
+        print(f"Moved {moved_count} misplaced entr{'y' if moved_count == 1 else 'ies'} to correct alphabetical section(s).")
+
+    # Sort and write back (using the reorganized list)
+    sorted_lines, header_indices = sort_lists_alphabetically(reorganized_lines)
 
     # New: remove adjacent exact duplicates where both [text] and (link) match
     final_lines, post_removed = remove_exact_duplicate_links(sorted_lines)
@@ -487,6 +699,11 @@ def main():
     # Write back using utf-8 as well
     with open("README.md", "w", encoding="utf-8") as file:
         file.writelines(final_lines)
+
+    # Create/update feed.json with portfolio data
+    portfolio_count = create_feed_json()
+    if portfolio_count:
+        print(f"Created feed.json with {portfolio_count} portfolio entries.")
 
 
 if __name__ == "__main__":
